@@ -13,6 +13,7 @@ import {
 } from '../context';
 import { REQUEST_ID_LOG_FIELD } from '../logger';
 import type { CookieJar, CookieOptions } from '../shared/cookie';
+import { selectedPerfLogTrackBody } from '../shared/ingest-log';
 import { clientIpHook, requestIdHook, timestampHook } from './hooks';
 import { resolveSession } from './session';
 
@@ -79,7 +80,10 @@ export interface RequestLoggingOptions {
   verboseClientIds?: string[];
 }
 
-/** One `info` line per request, named `request done`. */
+export function isTrackPath(path: string): boolean {
+  return path === '/track' || path.startsWith('/track/');
+}
+
 export function requestLogging(
   deps: AppDeps,
   options: RequestLoggingOptions = {}
@@ -90,7 +94,7 @@ export function requestLogging(
     .use(requestContext(deps))
     .onAfterResponse(
       { as: 'global' },
-      ({ ctx, request, path, query, body, timestamp, clientIpHeader }) => {
+      ({ ctx, request, path, query, body, set, timestamp, clientIpHeader }) => {
         // This global hook also runs for a request that matched no route, whose
         // `derive` never ran: no request logger and no arrival timestamp.
         if (!ctx) {
@@ -104,6 +108,40 @@ export function requestLogging(
         }
 
         const elapsed = Date.now() - timestamp;
+
+        if (isTrackPath(path)) {
+          const statusCode = typeof set.status === 'number' ? set.status : 200;
+          const fields = {
+            url: path,
+            method: request.method,
+            statusCode,
+            elapsed,
+          };
+          if (statusCode >= 400) {
+            const nlogId = selectedPerfLogTrackBody(body);
+            if (
+              ctx.trackErrorLogged &&
+              (!nlogId || ctx.trackErrorLogged.nlogId === nlogId)
+            ) {
+              ctx.logger.debug(fields, 'request done');
+            } else {
+              ctx.logger[statusCode >= 500 ? 'error' : 'warn'](
+                nlogId
+                  ? {
+                      ...fields,
+                      nlogId,
+                      stage: 'http_response',
+                      outcome: 'rejected',
+                    }
+                  : fields,
+                'request done'
+              );
+            }
+          } else {
+            ctx.logger.debug(fields, 'request done');
+          }
+          return;
+        }
 
         if (path.includes('trpc')) {
           ctx.logger.info(
@@ -127,7 +165,6 @@ export function requestLogging(
             method: request.method,
             elapsed,
             headers: pickHeaders(request.headers, LOGGED_INGEST_HEADERS),
-            body: path.startsWith('/track') ? body : undefined,
             clientIp: verbose ? ctx.ip : '',
             clientIpHeader: verbose ? clientIpHeader : '',
             userAgent: verbose ? (request.headers.get('user-agent') ?? '') : '',

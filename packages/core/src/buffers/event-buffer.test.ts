@@ -643,12 +643,13 @@ describe('EventBuffer', () => {
     } as any);
     await eventBuffer.flush();
 
-    chInsert.mockRejectedValueOnce(new Error('ClickHouse unavailable'));
+    const failure = new Error('ClickHouse unavailable');
+    chInsert.mockRejectedValueOnce(failure);
 
     // Errors propagate to tryFlush; the queue is preserved on CH failure.
-    await expect(eventBuffer.processBuffer()).rejects.toThrow(
-      'ClickHouse unavailable'
-    );
+    const processing = eventBuffer.processBuffer();
+    await expect(processing).rejects.toThrow('ClickHouse unavailable');
+    await expect(processing).rejects.toBe(failure);
     expect(await eventBuffer.getBufferSize()).toBe(1);
   });
 

@@ -8,7 +8,11 @@
 import { Elysia } from 'elysia';
 import type { AppDeps } from '../context';
 import { HttpError, normalizeError } from '../shared/errors';
-import { requestContext } from './context';
+import {
+  selectedPerfLogTrackBody,
+  summarizeIngestError,
+} from '../shared/ingest-log';
+import { isTrackPath, requestContext } from './context';
 
 const RATE_LIMITED_STATUS = 429;
 const SERVER_ERROR_STATUS = 500;
@@ -42,7 +46,8 @@ export interface ErrorHandlerOptions {
 export function errorHandler(deps: AppDeps, options: ErrorHandlerOptions) {
   return new Elysia({ name: 'core/http/error-handler' })
     .use(requestContext(deps))
-    .onError({ as: 'global' }, ({ code, error, set, request, path, ctx }) => {
+    .onError({ as: 'global' }, (context) => {
+      const { code, error, set, request, path, body, ctx } = context;
       const isValidation = code === 'VALIDATION';
       const normalized = normalizeError(error);
       const status = isValidation ? VALIDATION_STATUS : normalized.status;
@@ -71,16 +76,32 @@ export function errorHandler(deps: AppDeps, options: ErrorHandlerOptions) {
           error instanceof HttpError
             ? 'internal server error'
             : 'request error';
+        const track = isTrackPath(path);
+        const nlogId = track ? selectedPerfLogTrackBody(body) : undefined;
         const req = {
           id: ctx?.requestId,
           url: path,
           method: request.method,
-          headers: Object.fromEntries(request.headers),
+          headers: track ? undefined : Object.fromEntries(request.headers),
         };
+        const fields = track
+          ? {
+              err: summarizeIngestError(error),
+              req,
+              statusCode: status,
+              code,
+              ...(nlogId
+                ? { nlogId, stage: 'http_response', outcome: 'rejected' }
+                : {}),
+            }
+          : { err: error, req };
         if (status >= SERVER_ERROR_STATUS) {
-          logger.error({ err: error, req }, label);
+          logger.error(fields, label);
         } else {
-          logger.warn({ err: error, req }, label);
+          logger.warn(fields, label);
+        }
+        if (track && ctx) {
+          ctx.trackErrorLogged = { nlogId };
         }
       }
 

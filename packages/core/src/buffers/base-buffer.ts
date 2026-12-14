@@ -6,6 +6,7 @@ import { type ChQueryInput, type ChScope, chQuery } from '../ch-query';
 import type { CoreConfig } from '../config';
 import type { Logger } from '../logger';
 import type { ServiceDeps } from '../services';
+import { summarizeIngestError } from '../shared/ingest-log';
 import { defineRedisScript } from './redis-script';
 
 /** What a buffer needs from the boot scope; a test constructs its own. */
@@ -93,6 +94,13 @@ const FLUSH_PHASES = [
 
 export type FlushTrigger = 'add' | 'cron';
 
+type FlushStage =
+  | 'redis_lrange'
+  | 'clickhouse_insert'
+  | 'publish'
+  | 'redis_ltrim';
+export type ReportFlushStage = (stage: FlushStage) => void;
+
 export interface FlushObservation {
   buffer: string;
   /**
@@ -148,7 +156,7 @@ export class BaseBuffer {
    * one flush this instance is running.
    */
   private flushInFlight = false;
-  onFlush: () => Promise<void> | void;
+  onFlush: (reportStage?: ReportFlushStage) => Promise<void> | void;
   enableParallelProcessing: boolean;
 
   /**
@@ -201,7 +209,7 @@ export class BaseBuffer {
     protected readonly deps: BufferDeps,
     options: {
       name: string;
-      onFlush: () => Promise<void>;
+      onFlush: (reportStage?: ReportFlushStage) => Promise<void>;
       enableParallelProcessing?: boolean;
     }
   ) {
@@ -486,7 +494,10 @@ export class BaseBuffer {
    * logger. Catches observer errors so a bad metrics path can never break
    * the worker.
    */
-  private emitFlushObservation(obs: FlushObservation): void {
+  private emitFlushObservation(
+    obs: FlushObservation,
+    failureStage?: FlushStage
+  ): void {
     try {
       this.flushObserver?.(obs);
     } catch (error) {
@@ -526,7 +537,13 @@ export class BaseBuffer {
 
     if (obs.result === 'error') {
       this.logger.error(
-        { ...logPayload, err: obs.err },
+        failureStage
+          ? {
+              ...logPayload,
+              stage: failureStage,
+              err: summarizeIngestError(obs.err),
+            }
+          : { ...logPayload, err: obs.err },
         `Flush failed for ${this.name}`
       );
     } else if (obs.result === 'paused') {
@@ -567,36 +584,7 @@ export class BaseBuffer {
     }
 
     if (this.enableParallelProcessing) {
-      const onFlushStarted = performance.now();
-      try {
-        await this.onFlush();
-        this.emitFlushObservation({
-          buffer: this.name,
-          result: 'success',
-          trigger,
-          totalMs: performance.now() - startedAt,
-          rowsProcessed: this.inflightStats.rowsProcessed,
-          llenAtStart,
-          phases: {
-            ...this.inflightStats.phases,
-            onFlushMs: performance.now() - onFlushStarted,
-          },
-        });
-      } catch (error) {
-        this.emitFlushObservation({
-          buffer: this.name,
-          result: 'error',
-          trigger,
-          totalMs: performance.now() - startedAt,
-          rowsProcessed: this.inflightStats.rowsProcessed,
-          llenAtStart,
-          phases: {
-            ...this.inflightStats.phases,
-            onFlushMs: performance.now() - onFlushStarted,
-          },
-          err: error,
-        });
-      }
+      await this.runFlush(trigger, startedAt, llenAtStart);
       return;
     }
 
@@ -645,9 +633,25 @@ export class BaseBuffer {
 
     this.lockLost = false;
     const stopKeepAlive = this.keepLockAlive(lockId);
-    const onFlushStarted = performance.now();
     try {
-      await this.onFlush();
+      await this.runFlush(trigger, startedAt, llenAtStart);
+    } finally {
+      stopKeepAlive();
+      await this.releaseLock(lockId);
+    }
+  }
+
+  private async runFlush(
+    trigger: FlushTrigger,
+    startedAt: number,
+    llenAtStart: number | undefined
+  ): Promise<void> {
+    const onFlushStarted = performance.now();
+    let stage: FlushStage | undefined;
+    try {
+      await this.onFlush((currentStage) => {
+        stage = currentStage;
+      });
       this.emitFlushObservation({
         buffer: this.name,
         result: 'success',
@@ -661,22 +665,22 @@ export class BaseBuffer {
         },
       });
     } catch (error) {
-      this.emitFlushObservation({
-        buffer: this.name,
-        result: 'error',
-        trigger,
-        totalMs: performance.now() - startedAt,
-        rowsProcessed: this.inflightStats.rowsProcessed,
-        llenAtStart,
-        phases: {
-          ...this.inflightStats.phases,
-          onFlushMs: performance.now() - onFlushStarted,
+      this.emitFlushObservation(
+        {
+          buffer: this.name,
+          result: 'error',
+          trigger,
+          totalMs: performance.now() - startedAt,
+          rowsProcessed: this.inflightStats.rowsProcessed,
+          llenAtStart,
+          phases: {
+            ...this.inflightStats.phases,
+            onFlushMs: performance.now() - onFlushStarted,
+          },
+          err: error,
         },
-        err: error,
-      });
-    } finally {
-      stopKeepAlive();
-      await this.releaseLock(lockId);
+        stage
+      );
     }
   }
 }

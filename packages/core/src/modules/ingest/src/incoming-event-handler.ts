@@ -12,6 +12,11 @@ import type { SessionIngestResult } from '../../../buffers/session-buffer';
 import type { Ctx } from '../../../context';
 import type { Logger } from '../../../logger';
 import {
+  ingestEventLogId,
+  selectedPerfLogEventId,
+  summarizeIngestError,
+} from '../../../shared/ingest-log';
+import {
   getReferrerWithQuery,
   parseReferrer,
 } from '../../../shared/parse-referrer';
@@ -227,14 +232,14 @@ async function createEventAndNotify(
     deps
   );
   if (isExcluded) {
-    logger.info(
-      { event: payload.name, projectId },
+    logger.debug(
+      { eventId: ingestEventLogId(payload.id) },
       'Event excluded by project filter'
     );
     return null;
   }
 
-  logger.info({ event: payload }, 'Creating event');
+  logger.debug({ eventId: ingestEventLogId(payload.id) }, 'Creating event');
   const [event] = await Promise.all([
     deps.createEvent(payload),
     deps.checkNotificationRulesForEvent(payload).catch(() => null),
@@ -275,9 +280,25 @@ export async function incomingEvent(
         kafkaOffset: meta.offset,
       })
     : deps.logger;
+  const nlogId = selectedPerfLogEventId(jobPayload.event?.properties?.nlog_id);
+  const startedAt = nlogId ? performance.now() : 0;
   const result = await ingestIncomingEvent(jobPayload, deps, logger);
-  if (jobPayload.ai && isStoredEvent(result)) {
-    await storeAiEvent(jobPayload, result.document, deps);
+  if (nlogId || jobPayload.ai) {
+    const document = isStoredEvent(result) ? result.document : undefined;
+    if (nlogId) {
+      logger.info(
+        {
+          nlogId,
+          eventId: ingestEventLogId(document?.id ?? jobPayload.id),
+          stage: document ? 'worker_buffered' : 'worker_filtered',
+          elapsedMs: Math.round(performance.now() - startedAt),
+        },
+        'OpenPanel perf event checkpoint'
+      );
+    }
+    if (jobPayload.ai && document) {
+      await storeAiEvent(jobPayload, document, deps);
+    }
   }
   return result;
 }
@@ -450,8 +471,8 @@ async function ingestIncomingEvent(
   }
 
   if (await isEventExcludedByProjectFilter(baseEvent, projectId, deps)) {
-    logger.info(
-      { event: baseEvent.name, projectId },
+    logger.debug(
+      { eventId: ingestEventLogId(eventId) },
       'Skipping session_start and event (excluded by project filter)'
     );
     return null;
@@ -475,7 +496,10 @@ async function ingestIncomingEvent(
       .then(() => deps.metrics.sessionEndEnqueued('boundary'))
       .catch((error) => {
         logger.error(
-          { err: error, deviceId, sessionId: session.closed.id },
+          {
+            err: summarizeIngestError(error),
+            eventId: ingestEventLogId(eventId),
+          },
           'Error enqueueing session_end on boundary'
         );
       });
@@ -498,7 +522,10 @@ async function ingestIncomingEvent(
       deps
     ).catch((error) => {
       logger.error(
-        { err: error, event: baseEvent },
+        {
+          err: summarizeIngestError(error),
+          eventId: ingestEventLogId(eventId),
+        },
         'Error creating session start event'
       );
       throw error;

@@ -9,6 +9,13 @@ import type {
   IHeaders,
   KafkaMessage,
 } from 'kafkajs';
+import { REQUEST_ID_HEADER, REQUEST_ID_LOG_FIELD } from '../../../logger';
+import {
+  ingestEventLogId,
+  selectedPerfLogEventId,
+  summarizeIngestError,
+} from '../../../shared/ingest-log';
+import { sanitizeRequestId } from '../../../shared/request-id';
 import type { IncomingEventPayload } from './incoming-event';
 
 export interface KafkaConsumerHandle {
@@ -129,6 +136,18 @@ const defaultSleep = (ms: number): Promise<void> =>
 const errorMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
+function eventLogContext(payload?: IncomingEventPayload) {
+  const requestId = payload?.headers?.[REQUEST_ID_HEADER];
+  return {
+    [REQUEST_ID_LOG_FIELD]:
+      typeof requestId === 'string'
+        ? (sanitizeRequestId(requestId) ?? undefined)
+        : undefined,
+    eventId: ingestEventLogId(payload?.id),
+    nlogId: selectedPerfLogEventId(payload?.event?.properties?.nlog_id),
+  };
+}
+
 export interface EventsBatchHandler {
   eachBatch: (payload: EachBatchPayload) => Promise<void>;
   /**
@@ -174,7 +193,8 @@ export function createEventsBatchHandler(
     message: KafkaMessage,
     partition: number,
     reason: DeadLetterReason,
-    err: unknown
+    err: unknown,
+    payload?: IncomingEventPayload
   ): Promise<void> => {
     const label = String(partition);
     try {
@@ -190,13 +210,11 @@ export function createEventsBatchHandler(
       });
     } catch (dlqErr) {
       deps.metrics.deadLetterFailed(label);
-      // The WRITE failure goes in `err` — it is the news, and only that field
-      // gets the logger's error serializer. What the message originally did
-      // wrong rides along as text.
       deps.logger.error(
         {
-          err: dlqErr,
-          cause: errorMessage(err),
+          err: summarizeIngestError(dlqErr),
+          cause: summarizeIngestError(err),
+          ...eventLogContext(payload),
           partition,
           offset: message.offset,
           reason,
@@ -207,7 +225,13 @@ export function createEventsBatchHandler(
     }
     deps.metrics.deadLettered(label, reason);
     deps.logger.error(
-      { err, partition, offset: message.offset, reason },
+      {
+        err: summarizeIngestError(err),
+        ...eventLogContext(payload),
+        partition,
+        offset: message.offset,
+        reason,
+      },
       'kafka message dead-lettered — recorded and dropped'
     );
   };
@@ -230,10 +254,14 @@ export function createEventsBatchHandler(
         deps.metrics.handlerFailed(label);
         deps.logger.warn(
           {
-            err,
+            err: summarizeIngestError(err),
+            ...eventLogContext(payload),
             partition,
             offset,
-            projectId: payload.projectId,
+            projectId:
+              typeof payload?.projectId === 'string'
+                ? payload.projectId
+                : undefined,
             attempt,
             maxAttempts: deps.maxAttempts,
           },
@@ -266,7 +294,7 @@ export function createEventsBatchHandler(
       payload = JSON.parse(message.value.toString()) as IncomingEventPayload;
     } catch (err) {
       deps.logger.error(
-        { err, partition, offset: message.offset },
+        { err: summarizeIngestError(err), partition, offset: message.offset },
         'kafka message parse failed'
       );
       // Deterministic: retrying identical bytes cannot succeed.
@@ -282,7 +310,7 @@ export function createEventsBatchHandler(
     if (result.ok) {
       return;
     }
-    await deadLetter(message, partition, 'handler_error', result.err);
+    await deadLetter(message, partition, 'handler_error', result.err, payload);
   };
 
   // Consecutive durability failures per `topic-partition`, for the backoff
@@ -294,7 +322,7 @@ export function createEventsBatchHandler(
    * the whole batch for the broker to redeliver.
    */
   const bufferedEventsAreDurable = async (
-    partition: number,
+    batch: EachBatchPayload['batch'],
     closeDurabilityWindow: () => Promise<void>
   ): Promise<boolean> => {
     try {
@@ -302,7 +330,13 @@ export function createEventsBatchHandler(
       return true;
     } catch (err) {
       deps.logger.error(
-        { err, partition },
+        {
+          err: summarizeIngestError(err),
+          topic: batch.topic,
+          partition: batch.partition,
+          firstOffset: batch.messages[0]?.offset,
+          lastOffset: batch.messages.at(-1)?.offset,
+        },
         'buffered events could not be made durable — batch left unresolved for redelivery'
       );
       return false;
@@ -407,9 +441,7 @@ export function createEventsBatchHandler(
     // offset resolved below is committed the instant this handler returns. If
     // that push will not land, resolve NOTHING and let the broker redeliver
     // the whole batch — a duplicate is recoverable, a loss is not.
-    if (
-      await bufferedEventsAreDurable(batch.partition, closeDurabilityWindow)
-    ) {
+    if (await bufferedEventsAreDurable(batch, closeDurabilityWindow)) {
       durabilityFailures.delete(pk);
       // Resolve in strict ascending offset order, stopping at the first offset
       // that did not finish (e.g. an isStale/isRunning early-return mid-batch).

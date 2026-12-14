@@ -11,8 +11,15 @@
 // short-circuit (so a client whose events are dropped still counts).
 
 import type { AppDeps, HttpCtx } from '../../context';
+import { isTrackPath } from '../../http/context';
 import { defineRoutes } from '../../http/define';
 import { toIngestHeaders } from '../../shared/headers';
+import {
+  ingestEventLogId,
+  selectedPerfLogEventId,
+  selectedPerfLogTrackBody,
+  summarizeIngestError,
+} from '../../shared/ingest-log';
 import type { DeprecatedPostEventPayload } from './ingest.constants';
 import { zTrackHandlerPayload } from './ingest.constants';
 import {
@@ -25,6 +32,7 @@ import {
   type TrackOutcome,
 } from './ingest.service';
 import { validateIngestRequest } from './src/client-auth';
+import type { IncomingEventPayload } from './src/incoming-event';
 import { recordLegacyEventRequest } from './src/ingest.metrics';
 import { produceIncomingEvent } from './src/kafka';
 
@@ -38,6 +46,59 @@ const ACCEPTED_STATUS = 202;
 type StatusFn = (code: number, body?: unknown) => unknown;
 
 const PAYLOAD_TOO_LARGE = 413;
+
+function logTrackDecision(
+  ctx: HttpCtx,
+  body: unknown,
+  statusCode: number,
+  outcome: 'duplicate' | 'bot_filtered' | 'wind_down'
+) {
+  const nlogId = selectedPerfLogTrackBody(body);
+  if (nlogId) {
+    ctx.logger.info(
+      { nlogId, stage: 'http_response', statusCode, outcome },
+      'OpenPanel perf event checkpoint'
+    );
+  }
+}
+
+function produceTrackEvent(
+  ctx: HttpCtx,
+  payload: IncomingEventPayload,
+  partitionKey: string
+): Promise<void> {
+  const nlogId = selectedPerfLogEventId(payload.event.properties?.nlog_id);
+  if (!nlogId) {
+    return produceIncomingEvent(ctx.config, payload, partitionKey);
+  }
+
+  const eventId = ingestEventLogId(payload.id);
+  const startedAt = performance.now();
+  return produceIncomingEvent(ctx.config, payload, partitionKey).then(
+    () =>
+      ctx.logger.info(
+        {
+          nlogId,
+          eventId,
+          stage: 'kafka_ack',
+          elapsedMs: Math.round(performance.now() - startedAt),
+        },
+        'OpenPanel perf event checkpoint'
+      ),
+    (error: unknown) => {
+      ctx.logger.error(
+        {
+          nlogId,
+          eventId,
+          stage: 'kafka_produce',
+          err: summarizeIngestError(error),
+        },
+        'OpenPanel perf event Kafka produce failed'
+      );
+      throw error;
+    }
+  );
+}
 
 /**
  * kafkajs answers a body over the broker's `max.message.bytes` with a raw
@@ -114,11 +175,13 @@ async function botGuard({
   body,
   client,
   ctx,
+  path,
   status,
 }: {
   body: unknown;
   client: { projectId: string | null; secretVerified: boolean };
   ctx: HttpCtx;
+  path: string;
   status: StatusFn;
 }) {
   const bot = await checkIngestBot(ctx, {
@@ -128,6 +191,9 @@ async function botGuard({
     body,
   });
   if (bot) {
+    if (isTrackPath(path)) {
+      logTrackDecision(ctx, body, ACCEPTED_STATUS, 'bot_filtered');
+    }
     return status(202, { bot });
   }
 }
@@ -135,12 +201,16 @@ async function botGuard({
 /** The wind-down gate: the last `beforeHandle` on both ingest routers. */
 function windDownGuard(deps: AppDeps) {
   return async ({
+    body,
     client,
     ctx,
+    path,
     status,
   }: {
+    body: unknown;
     client: { projectId: string | null };
     ctx: HttpCtx;
+    path: string;
     status: StatusFn;
   }) => {
     const blocked = await isIngestionWoundDown(ctx, {
@@ -149,6 +219,9 @@ function windDownGuard(deps: AppDeps) {
       logger: ctx.logger,
     });
     if (blocked) {
+      if (isTrackPath(path)) {
+        logTrackDecision(ctx, body, WIND_DOWN_STATUS, 'wind_down');
+      }
       return status(WIND_DOWN_STATUS, { blocked: true });
     }
   };
@@ -172,6 +245,7 @@ export const ingestRoutes = defineRoutes((app, deps: AppDeps) => {
             body,
           })
         ) {
+          logTrackDecision(ctx, body, 200, 'duplicate');
           return status(200, { duplicate: true });
         }
       },
@@ -196,7 +270,7 @@ export const ingestRoutes = defineRoutes((app, deps: AppDeps) => {
               {
                 buffers: ctx.buffers,
                 produceIncomingEvent: (payload, partitionKey) =>
-                  produceIncomingEvent(ctx.config, payload, partitionKey),
+                  produceTrackEvent(ctx, payload, partitionKey),
                 deps: ctx,
               }
             );

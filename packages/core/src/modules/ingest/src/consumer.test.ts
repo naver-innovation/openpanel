@@ -489,7 +489,11 @@ describe('durability before commit', () => {
     const onActivity = mock(() => undefined);
     const { deps } = makeDeps({
       flushBufferedEvents: mock(() =>
-        Promise.reject(new Error('redis is unreachable'))
+        Promise.reject(
+          Object.assign(new Error('synthetic Redis args'), {
+            code: 'ECONNREFUSED',
+          })
+        )
       ),
       logger,
       onActivity,
@@ -506,6 +510,16 @@ describe('durability before commit', () => {
     // duplicate is recoverable; a loss is not.
     expect(resolvedOffsets(resolveOffset)).toEqual([]);
     expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      {
+        err: { name: 'Error', code: 'ECONNREFUSED', type: undefined },
+        topic: TOPIC,
+        partition: PARTITION,
+        firstOffset: '0',
+        lastOffset: '1',
+      },
+      'buffered events could not be made durable — batch left unresolved for redelivery'
+    );
     // Still a member of the group, and still visibly alive.
     expect(heartbeat).toHaveBeenCalled();
     expect(onActivity).toHaveBeenCalledTimes(1);
@@ -796,6 +810,49 @@ describe('dead letter to a capped redis list', () => {
     expect(metrics.deadLetterFailed).toHaveBeenCalledTimes(3);
     expect(metrics.deadLettered).not.toHaveBeenCalled();
     expect(resolvedOffsets(resolveOffset)).toEqual(['0', '1', '2']);
+  });
+
+  test('retry and terminal logs correlate the same event without logging its data', async () => {
+    const eventId = '12345678-1234-4234-8234-123456789abc';
+    const raw = 'synthetic payload detail';
+    const value = JSON.stringify({
+      ...payloadFor(0),
+      id: eventId,
+      headers: { 'request-id': ' trace-test ' },
+      event: { name: 'screen_view', properties: { detail: raw } },
+    });
+    const warn = mock(() => undefined);
+    const error = mock(() => undefined);
+    const { deps, sendToDeadLetter } = makeDeps({
+      handleEvent: () => Promise.reject(new Error(raw)),
+      logger: { info: mock(() => undefined), warn, error },
+    });
+    const { payload, resolveOffset } = makeBatch([message(0, 'a', value)]);
+
+    await createEventsBatchHandler(deps).eachBatch(payload);
+
+    const correlation = {
+      __wasl_op_trace_id: 'trace-test',
+      eventId,
+      partition: PARTITION,
+      offset: '0',
+    };
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ ...correlation, attempt: 3, maxAttempts: 3 }),
+      'kafka incomingEvent handler failed'
+    );
+    expect(error).toHaveBeenCalledWith(
+      expect.objectContaining({ ...correlation, reason: 'handler_error' }),
+      'kafka message dead-lettered — recorded and dropped'
+    );
+    expect(JSON.stringify([warn.mock.calls, error.mock.calls])).not.toContain(
+      raw
+    );
+    expect(sendToDeadLetter.mock.calls[0]?.[0]).toMatchObject({
+      value: Buffer.from(value),
+      error: raw,
+    });
+    expect(resolvedOffsets(resolveOffset)).toEqual(['0']);
   });
 
   test('a per-command error inside the MULTI counts as not recorded', async () => {

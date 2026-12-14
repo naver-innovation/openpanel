@@ -223,6 +223,7 @@ describe('requestLogging', () => {
       .get('/healthz/live', () => 'ok')
       .get('/trpc/report.list', () => 'ok')
       .post('/track', ({ body }) => body)
+      .get('/track/device-id', () => 'ok')
       .get('/export/events', () => 'ok');
     return { app, ...stub };
   };
@@ -321,7 +322,7 @@ describe('requestLogging', () => {
     });
   });
 
-  test('logs the /track body, and the ip only for a verbose client id', async () => {
+  test('keeps successful track logs compact at debug, including for verbose clients', async () => {
     const stub = build(['client-verbose']);
 
     await stub.app.handle(
@@ -336,15 +337,66 @@ describe('requestLogging', () => {
         body: JSON.stringify({ type: 'track' }),
       })
     );
+    await stub.app.handle(
+      new Request('http://localhost/track/device-id', {
+        headers: { 'openpanel-client-id': 'client-verbose' },
+      })
+    );
 
     await settled();
 
-    expect(lines(stub)[0]?.payload).toMatchObject({
-      url: '/track',
-      body: { type: 'track' },
-      clientIp: '203.0.113.12',
-      clientIpHeader: 'x-real-ip',
-      userAgent: 'op-sdk/1.0',
+    expect(lines(stub)).toEqual([
+      {
+        level: 'debug',
+        message: 'request done',
+        payload: {
+          url: '/track',
+          method: 'POST',
+          statusCode: 200,
+          elapsed: expect.any(Number),
+        },
+      },
+      {
+        level: 'debug',
+        message: 'request done',
+        payload: {
+          url: '/track/device-id',
+          method: 'GET',
+          statusCode: 200,
+          elapsed: expect.any(Number),
+        },
+      },
+    ]);
+  });
+
+  test.each([
+    [400, 'warn'],
+    [413, 'warn'],
+    [500, 'error'],
+  ] as const)('logs an explicit /track %i at %s', async (code, level) => {
+    const stub = stubAppDeps();
+    const app = new Elysia()
+      .use(requestLogging(stub.deps))
+      .post('/track', ({ status }) => status(code, 'synthetic response'));
+
+    await app.handle(
+      new Request('http://localhost/track', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ raw: 'synthetic request body' }),
+      })
+    );
+    await settled();
+
+    expect(stub.logger.lines).toContainEqual({
+      level,
+      message: 'request done',
+      payload: {
+        url: '/track',
+        method: 'POST',
+        statusCode: code,
+        elapsed: expect.any(Number),
+      },
     });
   });
 });

@@ -91,6 +91,7 @@ export interface HttpCtx extends Ctx {
   /** Memoized: two guards and a handler asking cost one lookup. */
   session: () => Promise<Session | null>;
   setCookie(name: string, value: string, options?: CookieOptions): void;
+  trackErrorLogged?: { nlogId: string | undefined };
   /**
    * Aborting it stops this request's ClickHouse reads: on client disconnect or,
    * for a transport with a deadline, when it passes. Set only on GET/HEAD.

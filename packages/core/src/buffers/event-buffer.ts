@@ -1,7 +1,12 @@
 import { sql } from '@openpanel/db/src/clickhouse/sql';
 import { getRedisCache, publishEvent } from '@openpanel/redis';
 import type { IClickhouseEvent } from '../modules/event/event.service';
-import { BaseBuffer, type BufferDeps } from './base-buffer';
+import { summarizeIngestError } from '../shared/ingest-log';
+import {
+  BaseBuffer,
+  type BufferDeps,
+  type ReportFlushStage,
+} from './base-buffer';
 
 const PROJECT_ID_NEEDLE = '"project_id":"';
 
@@ -114,9 +119,7 @@ export class EventBuffer extends BaseBuffer {
   constructor(deps: BufferDeps) {
     super(deps, {
       name: 'event',
-      onFlush: async () => {
-        await this.processBuffer();
-      },
+      onFlush: (reportStage) => this.processBuffer(reportStage),
     });
   }
 
@@ -357,7 +360,8 @@ export class EventBuffer extends BaseBuffer {
       this.flushRetryCount += 1;
       this.logger.warn(
         {
-          err: error,
+          err: summarizeIngestError(error),
+          stage: 'redis_rpush',
           eventCount: eventsToFlush.length,
           requeuedCount: orphaned.length,
           droppedForRedeliveryCount: droppedCount,
@@ -384,12 +388,15 @@ export class EventBuffer extends BaseBuffer {
     return this.queueKey;
   }
 
-  async processBuffer() {
-    await this.drainBatches(this.batchSize, () => this.processBatch());
+  async processBuffer(reportStage?: ReportFlushStage) {
+    await this.drainBatches(this.batchSize, () =>
+      this.processBatch(reportStage)
+    );
   }
 
   /** Inserts and trims one batch from the head of the queue; returns its size. */
-  private async processBatch(): Promise<number> {
+  private async processBatch(reportStage?: ReportFlushStage): Promise<number> {
+    reportStage?.('redis_lrange');
     const redis = getRedisCache();
 
     const lrangeStart = performance.now();
@@ -423,6 +430,7 @@ export class EventBuffer extends BaseBuffer {
       }
     }
 
+    reportStage?.('clickhouse_insert');
     const ch = this.resolveCh();
     const chStart = performance.now();
     await this.parallelLimit(
@@ -437,10 +445,12 @@ export class EventBuffer extends BaseBuffer {
     );
     const chInsertMs = performance.now() - chStart;
 
+    reportStage?.('publish');
     for (const [projectId, count] of countByProject) {
       publishEvent('events', 'batch', { projectId, count });
     }
 
+    reportStage?.('redis_ltrim');
     const trimStart = performance.now();
     await redis.ltrim(this.queueKey, queueEvents.length, -1);
     const trimMs = performance.now() - trimStart;
