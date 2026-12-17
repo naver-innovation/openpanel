@@ -79,7 +79,10 @@ describe('chart SQL / device segment', () => {
     ['event', 'count(*) as count'],
     ['user', 'countDistinct(profile_id) as count'],
     ['session', 'countDistinct(session_id) as count'],
-    ['user_average', 'COUNT(*)::float / COUNT(DISTINCT profile_id)::float as count'],
+    [
+      'user_average',
+      'COUNT(*)::float / COUNT(DISTINCT profile_id)::float as count',
+    ],
   ];
 
   for (const [segment, expression] of existingSegments) {
