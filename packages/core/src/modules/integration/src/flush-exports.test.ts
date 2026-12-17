@@ -302,7 +302,6 @@ describe.skipIf(!available)('flush-exports -> GCS end to end', () => {
   it(
     'writes batch files then a manifest that points at them',
     async () => {
-      process.env.GCS_API_ENDPOINT = EMULATOR;
       await fetch(`${EMULATOR}/storage/v1/b`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -316,7 +315,14 @@ describe.skipIf(!available)('flush-exports -> GCS end to end', () => {
         format: 'jsonl_gzip' as const,
         serviceAccountKey: KEY,
       };
-      const adapter = createGCSAdapter(config, testCoreConfig());
+      const coreConfig = testCoreConfig();
+      const adapter = createGCSAdapter(config, {
+        ...coreConfig,
+        objectStoreExport: {
+          ...coreConfig.objectStoreExport,
+          gcsApiEndpoint: EMULATOR,
+        },
+      });
 
       const events = [1, 2, 3].map(chEvent).map(clickhouseEventToExportEvent);
       const batch = await createBatch(
